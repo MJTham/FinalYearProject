@@ -1,0 +1,8 @@
+pytest==8.3.4
+ruff==0.8.4
+PyYAML==6.0.2
+numpy==1.26.4
+Pillow==11.0.0
+pandas==2.2.3
+altair==5.5.0
+tqdm==4.67.1

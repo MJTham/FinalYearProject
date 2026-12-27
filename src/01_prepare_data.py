@@ -1,136 +1,177 @@
 """
 PSEUDOCODE / STEPS:
-1. Define Configuration Constants (Paths, Classes, Class Names).
+1. Define Configuration Constants (Repo-relative paths, Classes, Class Names via src.config).
 2. Define the 'process_dataset' function that splits data into Task 1 and Task 2:
     2.1. Define source and destination directories for images and labels.
-    2.2. Create destination directories if they don't exist.
+    2.2. Create destination directories if they don't exist (clean rebuild optional).
     2.3. Check if the source label directory exists; skip if missing.
-    2.4. Loop through every label file in the source directory:
+    2.4. Loop deterministically (sorted) through every label file in the source directory:
          2.4.1. Read all lines (objects) from the label file.
          2.4.2. Filter lines: Check if class ID belongs to Task 1 or Task 2.
          2.4.3. Find the corresponding image file (checking multiple extensions).
-         2.4.4. If the image exists, save the filtered label file to the respective Task folder.
-         2.4.5. Create a symbolic link for the image in the Task folder (to save space).
-3. Define the 'create_yaml' function to generate YOLO dataset configuration files.
+         2.4.4. Save the filtered label file to the respective Task folder.
+         2.4.5. Safely link (or copy) the image within the allowed data root.
+3. Define the 'create_yaml' function to generate portable YOLO dataset configuration files.
 4. Main Execution Block:
-    4.1. Process both 'train' and 'valid' splits.
-    4.2. Generate YAML files for Task 1 and Task 2.
+    4.1. Process both 'train' and 'valid' splits and verify zero train/val stem leakage.
+    4.2. Generate repo-relative YAML files for Task 1 and Task 2.
 """
 
-import os
+from __future__ import annotations
+
+import argparse
 import shutil
+import sys
 from pathlib import Path
+
 import yaml
 from tqdm import tqdm
 
-# 1. Define Configuration Constants
-BASE_DIR = Path("/Users/mjtham/Documents/Yolov8ContinualLearning/data")
-SOURCE_DIR = BASE_DIR / "VOC"
-T1_DIR = BASE_DIR / "VOC_T1"
-T2_DIR = BASE_DIR / "VOC_T2"
+# Allow running directly as `python src/01_prepare_data.py` without PYTHONPATH=.
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
-T1_CLASSES = list(range(0, 10))
-T2_CLASSES = list(range(10, 20))
+from src.config import (  # noqa: E402
+    DEFAULT_CONFIG,
+    TASK1_CLASSES,
+    TASK2_CLASSES,
+    VOC_CLASSES,
+    safe_link_or_copy,
+)
 
-NAMES = [
-    'aeroplane', 'bicycle', 'bird', 'boat', 'bottle', 'bus', 'car', 'cat', 'chair', 'cow',
-    'diningtable', 'dog', 'horse', 'motorbike', 'person', 'pottedplant', 'sheep', 'sofa', 'train', 'tvmonitor'
-]
+T1_CLASSES = set(TASK1_CLASSES)
+T2_CLASSES = set(TASK2_CLASSES)
+NAMES = list(VOC_CLASSES)
 
-# 2. Define process_dataset function
-def process_dataset(split):
-    # 2.1. Define source and destination directories
-    src_images = SOURCE_DIR / split / "images"
-    src_labels = SOURCE_DIR / split / "labels"
-    
-    t1_images = T1_DIR / split / "images"
-    t1_labels = T1_DIR / split / "labels"
-    t2_images = T2_DIR / split / "images"
-    t2_labels = T2_DIR / split / "labels"
-    
-    # 2.2. Create destination directories
-    for p in [t1_images, t1_labels, t2_images, t2_labels]:
+
+def process_dataset(
+    split: str,
+    source_dir: Path | None = None,
+    t1_dir: Path | None = None,
+    t2_dir: Path | None = None,
+    allowed_root: Path | None = None,
+    clean: bool = False,
+) -> set[str]:
+    """Filter VOC labels for a split into Task 1 (0-9) and Task 2 (10-19)."""
+    data_dir = DEFAULT_CONFIG.data_dir
+    src_root = Path(source_dir) if source_dir is not None else (data_dir / "VOC")
+    dst_t1 = Path(t1_dir) if t1_dir is not None else (data_dir / "VOC_T1")
+    dst_t2 = Path(t2_dir) if t2_dir is not None else (data_dir / "VOC_T2")
+    root_guard = Path(allowed_root) if allowed_root is not None else src_root
+
+    src_images = src_root / split / "images"
+    src_labels = src_root / split / "labels"
+
+    t1_images = dst_t1 / split / "images"
+    t1_labels = dst_t1 / split / "labels"
+    t2_images = dst_t2 / split / "images"
+    t2_labels = dst_t2 / split / "labels"
+
+    for p in (t1_images, t1_labels, t2_images, t2_labels):
+        if clean and p.exists():
+            shutil.rmtree(p)
         p.mkdir(parents=True, exist_ok=True)
-    
-    # 2.3. Check source existence
+
     if not src_labels.exists():
         print(f"Warning: {src_labels} does not exist. Skipping {split}.")
-        return
+        return set()
 
-    # 2.4. Loop through every label file
-    for label_file in tqdm(list(src_labels.glob("*.txt")), desc=f"Processing {split}"):
-        
-        # 2.4.1. Read all lines
-        with open(label_file, 'r') as f:
+    processed_stems: set[str] = set()
+    for label_file in tqdm(sorted(src_labels.glob("*.txt")), desc=f"Processing {split}"):
+        with label_file.open("r", encoding="utf-8") as f:
             lines = f.readlines()
-            
-        t1_lines = []
-        t2_lines = []
-        
-        # 2.4.2. Filter lines by class ID
+
+        t1_lines: list[str] = []
+        t2_lines: list[str] = []
+
         for line in lines:
             parts = line.strip().split()
-            if not parts: continue
+            if not parts:
+                continue
             try:
                 cls_id = int(parts[0])
             except ValueError:
                 continue
-            
+
             if cls_id in T1_CLASSES:
                 t1_lines.append(line)
             elif cls_id in T2_CLASSES:
                 t2_lines.append(line)
-                
-        # 2.4.3. Find corresponding image file
+
         image_file = None
-        for ext in ['.jpg', '.jpeg', '.png', '.bmp']:
+        for ext in (".jpg", ".jpeg", ".png", ".bmp"):
             temp = src_images / (label_file.stem + ext)
             if temp.exists():
                 image_file = temp
                 break
-        
-        if not image_file:
-             continue # Skip if image not found
 
-        # 2.4.4. Save filtered labels and 2.4.5. link images for Task 1
+        if image_file is None:
+            continue
+
         if t1_lines:
-            with open(t1_labels / label_file.name, 'w') as f:
+            with (t1_labels / label_file.name).open("w", encoding="utf-8") as f:
                 f.writelines(t1_lines)
-            # Symlink image
-            dst_img = t1_images / image_file.name
-            if not dst_img.exists():
-                os.symlink(image_file, dst_img)
-                
-        # 2.4.4. Save filtered labels and 2.4.5. link images for Task 2
+            safe_link_or_copy(image_file, t1_images / image_file.name, allowed_root=root_guard)
+            processed_stems.add(label_file.stem)
+
         if t2_lines:
-            with open(t2_labels / label_file.name, 'w') as f:
+            with (t2_labels / label_file.name).open("w", encoding="utf-8") as f:
                 f.writelines(t2_lines)
-            # Symlink image
-            dst_img = t2_images / image_file.name
-            if not dst_img.exists():
-                os.symlink(image_file, dst_img)
+            safe_link_or_copy(image_file, t2_images / image_file.name, allowed_root=root_guard)
+            processed_stems.add(label_file.stem)
 
-# 3. Define create_yaml function
-def create_yaml(name, path_dir):
+    return processed_stems
+
+
+def create_yaml(name: str, path_dir: Path | str, base_dir: Path | None = None) -> Path:
+    """Write a portable YOLO dataset YAML file."""
+    target_base = Path(base_dir) if base_dir is not None else DEFAULT_CONFIG.data_dir
+    target_base.mkdir(parents=True, exist_ok=True)
+
+    path_obj = Path(path_dir)
+    try:
+        yaml_path_str = path_obj.resolve().relative_to(DEFAULT_CONFIG.base_dir.resolve()).as_posix()
+    except ValueError:
+        yaml_path_str = path_obj.as_posix()
+
     data = {
-        'path': str(path_dir),
-        'train': 'train/images',
-        'val': 'valid/images',
-        'nc': 20, 
-        'names': NAMES
+        "path": yaml_path_str,
+        "train": "train/images",
+        "val": "valid/images",
+        "nc": len(NAMES),
+        "names": NAMES,
     }
-    with open(BASE_DIR / f"{name}.yaml", 'w') as f:
+    out_file = target_base / f"{name}.yaml"
+    with out_file.open("w", encoding="utf-8") as f:
         yaml.dump(data, f, sort_keys=False)
+    return out_file
 
-# 4. Main Execution Block
-if __name__ == "__main__":
+
+def main(data_dir: Path | None = None, clean: bool = False) -> None:
+    base_dir = Path(data_dir).resolve() if data_dir is not None else DEFAULT_CONFIG.data_dir
+    source_dir = base_dir / "VOC"
+    t1_dir = base_dir / "VOC_T1"
+    t2_dir = base_dir / "VOC_T2"
+
     print("Preparing T1 and T2 datasets...")
-    
-    # 4.1. Process both splits
-    process_dataset("train")
-    process_dataset("valid")
-    
-    # 4.2. Generate YAML files
-    create_yaml("VOC_T1", T1_DIR)
-    create_yaml("VOC_T2", T2_DIR)
+    train_stems = process_dataset("train", source_dir, t1_dir, t2_dir, allowed_root=source_dir, clean=clean)
+    val_stems = process_dataset("valid", source_dir, t1_dir, t2_dir, allowed_root=source_dir, clean=clean)
+
+    overlap = train_stems & val_stems
+    if overlap:
+        raise ValueError(
+            f"Data leakage detected: {len(overlap)} shared image stems between train and valid."
+        )
+
+    create_yaml("VOC_T1", t1_dir, base_dir=base_dir)
+    create_yaml("VOC_T2", t2_dir, base_dir=base_dir)
     print("Data preparation complete.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Split PASCAL VOC into Task 1 and Task 2 datasets.")
+    parser.add_argument("--data-dir", type=Path, default=None, help="Override data directory")
+    parser.add_argument("--clean", action="store_true", help="Clean existing T1/T2 directories first")
+    args = parser.parse_args()
+    main(data_dir=args.data_dir, clean=args.clean)
