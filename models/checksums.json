@@ -1,0 +1,7 @@
+{
+  "models/yolov8n.pt": "f59b3d833e2ff32e194b5bb8e08d211dc7c5bdf144b90d2c8412c47ccfc83b36",
+  "models/model_t1.pt": "78d840d1324af4a2b768b531b08df270d748fc8e68ec281116e9bad32a047507",
+  "models/model_t2_naive.pt": "24a28f36997adc4897ebabaa3445fb92830d9a30eaffbbbcd0c1ae10c0a5ea05",
+  "models/model_t2_continual.pt": "e1759e1dbf91097f221db71c09713501c9e427a6ab3541975475601ae9c92ee5",
+  "data/memory.index": "b36bb139a4560d0da7bebf95bc5c74bcbd5a4f45d3ebd99ef48a2fa3778ec8db"
+}

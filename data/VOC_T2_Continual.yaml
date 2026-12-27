@@ -1,5 +1,6 @@
-path: data/VOC_T2_Continual/train/images
-val: /Users/mjtham/Documents/Yolov8ContinualLearning/data/VOC_T2/valid/images
+path: data
+train: VOC_T2_Continual/train/images
+val: VOC_T2/valid/images
 nc: 20
 names:
 - aeroplane

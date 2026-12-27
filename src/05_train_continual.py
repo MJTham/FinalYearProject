@@ -1,69 +1,116 @@
 """
 PSEUDOCODE / STEPS:
 1. Initialize the Continual Training Process (Experience Replay):
-    1.1. Print start message.
-    1.2. Generate the "Replay Dataset":
-         - This involves mixing new Task 2 data with a subset of old Task 1 data (exemplars).
-         - Returns the path to the new YAML configuration file.
-    1.3. Verify that the previous model (Task 1) exists.
-    1.4. Load the Task 1 model as the starting point.
-    1.5. Train the model on the Mixed Dataset:
-         - Uses the same robust parameters (MPS device, no workers, 5 epochs).
-         - This ensures the model learns Task 2 while "revisiting" Task 1.
-    1.6. Define source and destination paths for the best weights.
-    1.7. Save/Copy the best weights to 'models/model_t2_continual.pt'.
-    1.8. Handle error if weights are not found.
-2. Main Entry Point:
-    2.1. Execute the continual training function.
+    1.1. Resolve compute device (cuda -> mps -> cpu) and set deterministic seeds.
+    1.2. Generate the Replay Dataset (Task 2 + Task 1 exemplars with merged labels).
+    1.3. Verify Task 1 model exists and passes SHA-256 integrity check.
+    1.4. Train on the mixed replay dataset and save best weights to models/model_t2_continual.pt.
+2. Main Entry Point with argparse CLI.
 """
 
-from ultralytics import YOLO
-from src.utils.custom_dataloader import create_replay_dataset
+from __future__ import annotations
+
+import argparse
 import shutil
-import os
+import sys
+from pathlib import Path
+from typing import Optional
 
-# 1. Initialize Continual Training
-def train_continual():
-    # 1.1. Print start message
-    print("Starting Continual Training (Experience Replay)...")
-    
-    # 1.2. Generate Dataset
-    # This step is critical: it creates the 'memory' mix
-    dataset_yaml = create_replay_dataset()
-    
-    # 1.3. Verify T1 Model
-    if not os.path.exists('models/model_t1.pt'):
-        print("Error: models/model_t1.pt not found. Please run train_baseline.py first.")
-        return
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
-    # 1.4. Load T1 Model
-    model = YOLO('models/model_t1.pt')
-    
-    # 1.5. Train on the mixed dataset
-    results = model.train(
+from src.config import (  # noqa: E402
+    DEFAULT_CONFIG,
+    resolve_device,
+    set_global_seed,
+    verify_artifact_sha256,
+)
+from src.utils.custom_dataloader import create_replay_dataset  # noqa: E402
+
+
+def train_continual(
+    t2_yaml: str | Path | None = None,
+    t1_weights: str | Path | None = None,
+    epochs: int = 5,
+    imgsz: int = 640,
+    batch: int = 16,
+    patience: int = 5,
+    workers: int = 0,
+    seed: int = DEFAULT_CONFIG.seed,
+    device: Optional[str] = None,
+    project: str | Path | None = None,
+    name: str = "model_t2_continual",
+    verify_checksum: bool = True,
+) -> Optional[Path]:
+    resolved_device = resolve_device(device)
+    set_global_seed(seed)
+
+    weights_path = Path(t1_weights) if t1_weights is not None else (DEFAULT_CONFIG.models_dir / "model_t1.pt")
+    project_dir = Path(project) if project is not None else DEFAULT_CONFIG.models_dir
+
+    print(f"Starting Continual Training (device={resolved_device}, seed={seed})...")
+    dataset_yaml = create_replay_dataset(t2_yaml_path=t2_yaml)
+
+    if not weights_path.exists():
+        print(f"Error: {weights_path} not found. Please run 02_train_baseline.py first.")
+        return None
+
+    if verify_checksum:
+        verify_artifact_sha256(weights_path)
+
+    from ultralytics import YOLO
+
+    model = YOLO(str(weights_path))
+    model.train(
         data=dataset_yaml,
-        epochs=5,
-        imgsz=640,
-        project='models',
-        name='model_t2_continual',
+        epochs=epochs,
+        imgsz=imgsz,
+        batch=batch,
+        project=str(project_dir),
+        name=name,
         exist_ok=True,
-        patience=5,
-        device='mps',
-        workers=0
+        patience=patience,
+        device=resolved_device,
+        workers=workers,
+        seed=seed,
+        deterministic=True,
     )
-    
-    # 1.6. Define save paths
-    src_path = 'models/model_t2_continual/weights/best.pt'
-    dst_path = 'models/model_t2_continual.pt'
-    
-    # 1.7. Save model
-    if os.path.exists(src_path):
+
+    src_path = project_dir / name / "weights" / "best.pt"
+    dst_path = project_dir / f"{name}.pt"
+
+    if src_path.exists():
         shutil.copy(src_path, dst_path)
         print(f"Saved Continual model to {dst_path}")
-    # 1.8. Handle errors
-    else:
-        print("Error: Continual model weights not found.")
+        return dst_path
 
-# 2. Main Entry Point
-if __name__ == '__main__':
-    train_continual()
+    print("Error: Continual model weights not found.")
+    return None
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Train Continual Task 2 YOLOv8 model with Experience Replay.")
+    parser.add_argument("--t2-yaml", default=None, help="Path to Task 2 dataset YAML")
+    parser.add_argument("--t1-weights", default=None, help="Path to Task 1 weights")
+    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--imgsz", type=int, default=640)
+    parser.add_argument("--batch", type=int, default=16)
+    parser.add_argument("--patience", type=int, default=5)
+    parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=DEFAULT_CONFIG.seed)
+    parser.add_argument("--device", default=None, help="Device override (auto/cpu/cuda/mps)")
+    parser.add_argument("--skip-checksum", action="store_true", help="Skip SHA-256 verification")
+    args = parser.parse_args()
+    train_continual(
+        t2_yaml=args.t2_yaml,
+        t1_weights=args.t1_weights,
+        epochs=args.epochs,
+        imgsz=args.imgsz,
+        batch=args.batch,
+        patience=args.patience,
+        workers=args.workers,
+        seed=args.seed,
+        device=args.device,
+        verify_checksum=not args.skip_checksum,
+    )

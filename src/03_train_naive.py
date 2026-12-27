@@ -1,85 +1,131 @@
 """
 PSEUDOCODE / STEPS:
 1. Initialize the training process for Task 2 (Naive approach):
-    1.1. Print start message.
-    1.2. Verify that the previous model (model_t1.pt) exists; error if missing.
-    1.3. Load the Task 1 model as the starting point.
-    1.4. Define a callback function to clear MPS cache after each epoch (memory management).
-    1.5. Attach the callback to the model.
-    1.6. Check if there is an existing checkpoint to resume training.
-    1.7. If checkpoint exists, resume training from there.
-    1.8. If no checkpoint, start fresh training on Task 2 data (VOC_T2.yaml):
-         - Use same parameters as Task 1 (5 epochs, 640px, MPS device).
-    1.9. Define source and destination paths for the best model weights.
-    1.10. Save/Copy the best weights to 'models/model_t2_naive.pt'.
-    1.11. Handle error if weights are not found.
-2. Main Entry Point:
-    2.1. Execute the naive training function.
+    1.1. Resolve compute device (cuda -> mps -> cpu) and set deterministic seeds.
+    1.2. Verify prior Task 1 model exists and passes SHA-256 integrity check.
+    1.3. Attach device-agnostic epoch-end cache cleanup callback (CUDA/MPS/CPU).
+    1.4. Resume from checkpoint ONLY when --resume is explicitly passed (with consistent batch & device).
+    1.5. Otherwise start fresh training on Task 2 data (data/VOC_T2.yaml).
+    1.6. Copy best weights to models/model_t2_naive.pt.
+2. Main Entry Point with argparse CLI.
 """
 
-from ultralytics import YOLO
+from __future__ import annotations
+
+import argparse
 import shutil
-import os
-import torch
-import gc
+import sys
+from pathlib import Path
+from typing import Optional
 
-# 1. Initialize Training Process for Task 2 (Naive)
-def train_naive():
-    # 1.1. Print start message
-    print("Starting Naive T2 Training...")
-    
-    # 1.2. Verify prior model existence
-    if not os.path.exists('models/model_t1.pt'):
-        print("Error: models/model_t1.pt not found. Run train_baseline.py first.")
-        return
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
-    # 1.3. Load the T1 model
-    model = YOLO('models/model_t1.pt')
+from src.config import (  # noqa: E402
+    DEFAULT_CONFIG,
+    clear_device_cache,
+    resolve_device,
+    set_global_seed,
+    verify_artifact_sha256,
+)
 
-    # 1.4. Define memory cleanup callback
+
+def train_naive(
+    data: str | Path | None = None,
+    t1_weights: str | Path | None = None,
+    epochs: int = 5,
+    imgsz: int = 640,
+    batch: int = 16,
+    patience: int = 5,
+    workers: int = 0,
+    seed: int = DEFAULT_CONFIG.seed,
+    device: Optional[str] = None,
+    resume: bool = False,
+    project: str | Path | None = None,
+    name: str = "model_t2_naive",
+    verify_checksum: bool = True,
+) -> Optional[Path]:
+    resolved_device = resolve_device(device)
+    set_global_seed(seed)
+
+    data_yaml = Path(data) if data is not None else (DEFAULT_CONFIG.data_dir / "VOC_T2.yaml")
+    weights_path = Path(t1_weights) if t1_weights is not None else (DEFAULT_CONFIG.models_dir / "model_t1.pt")
+    project_dir = Path(project) if project is not None else DEFAULT_CONFIG.models_dir
+
+    print(f"Starting Naive T2 Training (device={resolved_device}, seed={seed})...")
+
+    if not weights_path.exists():
+        print(f"Error: {weights_path} not found. Run 02_train_baseline.py first.")
+        return None
+
+    from ultralytics import YOLO
+
     def on_train_epoch_end(trainer):
-        if torch.backends.mps.is_available():
-            torch.mps.empty_cache()
-            gc.collect()
-            print("MPS cache cleared and garbage collected.")
+        clear_device_cache(resolved_device)
 
-    # 1.5. Attach callback
-    model.add_callback("on_train_epoch_end", on_train_epoch_end)
-
-    # 1.6. Check for checkpoint
-    checkpoint_path = 'models/model_t2_naive/weights/last.pt'
-    if os.path.exists(checkpoint_path):
-        # 1.7. Resume training
-        print(f"Resuming training from {checkpoint_path} with batch=8...")
-        model = YOLO(checkpoint_path)
-        results = model.train(resume=True, batch=8)
+    checkpoint_path = project_dir / name / "weights" / "last.pt"
+    if resume and checkpoint_path.exists():
+        print(f"Resuming training from {checkpoint_path} (batch={batch}, device={resolved_device})...")
+        model = YOLO(str(checkpoint_path))
+        model.add_callback("on_train_epoch_end", on_train_epoch_end)
+        model.train(resume=True, batch=batch, device=resolved_device)
     else:
-        # 1.8. Start fresh training
-        # Train the model on T2 data (fresh start)
-        results = model.train(
-            data='data/VOC_T2.yaml',
-            epochs=5,
-            imgsz=640,
-            project='models',
-            name='model_t2_naive',
+        if verify_checksum:
+            verify_artifact_sha256(weights_path)
+        model = YOLO(str(weights_path))
+        model.add_callback("on_train_epoch_end", on_train_epoch_end)
+        model.train(
+            data=str(data_yaml),
+            epochs=epochs,
+            imgsz=imgsz,
+            batch=batch,
+            project=str(project_dir),
+            name=name,
             exist_ok=True,
-            patience=5,
-            device='mps',
-            workers=0
+            patience=patience,
+            device=resolved_device,
+            workers=workers,
+            seed=seed,
+            deterministic=True,
         )
-    
-    # 1.9. Define save paths
-    src_path = 'models/model_t2_naive/weights/best.pt'
-    dst_path = 'models/model_t2_naive.pt'
-    
-    # 1.10. Save model weights
-    if os.path.exists(src_path):
+
+    src_path = project_dir / name / "weights" / "best.pt"
+    dst_path = project_dir / f"{name}.pt"
+
+    if src_path.exists():
         shutil.copy(src_path, dst_path)
         print(f"Saved Naive T2 model to {dst_path}")
-    # 1.11. Handle errors
-    else:
-        print("Error: Naive T2 model weights not found.")
+        return dst_path
 
-# 2. Main Entry Point
-if __name__ == '__main__':
-    train_naive()
+    print("Error: Naive T2 model weights not found.")
+    return None
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Train Naive Task 2 YOLOv8 model.")
+    parser.add_argument("--data", default=None, help="Path to Task 2 dataset YAML")
+    parser.add_argument("--t1-weights", default=None, help="Path to Task 1 weights")
+    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--imgsz", type=int, default=640)
+    parser.add_argument("--batch", type=int, default=16)
+    parser.add_argument("--patience", type=int, default=5)
+    parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=DEFAULT_CONFIG.seed)
+    parser.add_argument("--device", default=None, help="Device override (auto/cpu/cuda/mps)")
+    parser.add_argument("--resume", action="store_true", help="Explicitly resume from last.pt")
+    parser.add_argument("--skip-checksum", action="store_true", help="Skip SHA-256 verification")
+    args = parser.parse_args()
+    train_naive(
+        data=args.data,
+        t1_weights=args.t1_weights,
+        epochs=args.epochs,
+        imgsz=args.imgsz,
+        batch=args.batch,
+        patience=args.patience,
+        workers=args.workers,
+        seed=args.seed,
+        device=args.device,
+        resume=args.resume,
+        verify_checksum=not args.skip_checksum,
+    )
